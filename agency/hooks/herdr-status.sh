@@ -64,8 +64,29 @@ report() {
 # --- Tab label with a state symbol -------------------------------------------
 
 SYM_WORKING="◑" SYM_IDLE="○" SYM_ATTENTION="⚠"
-STATE_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/agency-herdr"
+# Per-user state only: the runtime dir, else ~/.cache — never a shared /tmp.
+STATE_DIR="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/agency-herdr"
 STATE_FILE="$STATE_DIR/$(printf '%s' "$HERDR_PANE_ID" | tr -c 'A-Za-z0-9_.-' '_').tab"
+
+# The state directory must be a real directory we own, mode 700.
+state_dir_ok() {
+    [[ -d "$STATE_DIR" ]] || mkdir -p -m 700 "$STATE_DIR" 2> /dev/null || return 1
+    [[ -d "$STATE_DIR" && ! -L "$STATE_DIR" && -O "$STATE_DIR" ]]
+}
+
+# write_state <state> <orig> <base>: atomic, and never through a symlink.
+write_state() {
+    state_dir_ok || return 1
+    local tmp
+    tmp=$(mktemp "$STATE_DIR/.tab.XXXXXX" 2> /dev/null) || return 1
+    printf '%s\n%s\n%s\n' "$1" "$2" "$3" > "$tmp" 2> /dev/null || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$STATE_FILE" 2> /dev/null || { rm -f "$tmp"; return 1; }
+}
+
+# A state file is only trusted if it is a regular file of ours.
+state_file_ok() {
+    [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" && -O "$STATE_FILE" ]]
+}
 
 hcall() {
     if command -v timeout > /dev/null 2>&1; then
@@ -86,7 +107,7 @@ tab_begin() {
     local agent="$1" orig base
     orig=$(hcall tab get "$HERDR_TAB_ID" | jq -r '.result.tab.label // ""' 2> /dev/null) || orig=""
     # A label we wrote earlier (session restarted in the same tab): unwrap it.
-    if [[ -f "$STATE_FILE" ]]; then
+    if state_file_ok; then
         local prev_orig prev_base
         prev_orig=$(sed -n 2p "$STATE_FILE" 2> /dev/null) || prev_orig=""
         prev_base=$(sed -n 3p "$STATE_FILE" 2> /dev/null) || prev_base=""
@@ -97,8 +118,7 @@ tab_begin() {
     base="$orig"
     [[ -z "$base" || "$base" =~ ^[0-9]+$ ]] && base="$agent"
     [[ -n "$base" ]] || return 0
-    mkdir -p "$STATE_DIR" 2> /dev/null || return 0
-    printf '%s\n%s\n%s\n' "idle" "$orig" "$base" > "$STATE_FILE" 2> /dev/null || return 0
+    write_state "idle" "$orig" "$base" || return 0
     hcall tab rename "$HERDR_TAB_ID" "$SYM_IDLE $base" > /dev/null || true
 }
 
@@ -107,9 +127,9 @@ tab_state() {
     tab_enabled || return 0
     # No SessionStart seen (session resumed, or the hook was registered while
     # it ran): pick the tab up now, naming it from the environment if needed.
-    if [[ ! -f "$STATE_FILE" ]]; then
+    if ! state_file_ok; then
         tab_begin "${CLAUDE_AGENT_NAME:-${CLAUDE_SESSION_NAME:-${AGENTNAME:-}}}"
-        [[ -f "$STATE_FILE" ]] || return 0
+        state_file_ok || return 0
     fi
     local new="$1" cur orig base sym
     { IFS= read -r cur; IFS= read -r orig; IFS= read -r base; } < "$STATE_FILE" || true
@@ -119,13 +139,13 @@ tab_state() {
         attention) sym="$SYM_ATTENTION" ;;
         *)         sym="$SYM_IDLE" ;;
     esac
-    printf '%s\n%s\n%s\n' "$new" "$orig" "$base" > "$STATE_FILE" 2> /dev/null || return 0
+    write_state "$new" "$orig" "$base" || return 0
     hcall tab rename "$HERDR_TAB_ID" "$sym $base" > /dev/null || true
 }
 
 # tab_end: give the tab its own label back.
 tab_end() {
-    [[ -f "$STATE_FILE" ]] || return 0
+    state_file_ok || return 0
     local cur orig base
     { IFS= read -r cur; IFS= read -r orig; IFS= read -r base; } < "$STATE_FILE" || true
     rm -f "$STATE_FILE" 2> /dev/null || true

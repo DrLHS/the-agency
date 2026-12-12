@@ -418,6 +418,25 @@ _tab_event() {
     [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "api-work" ]
 }
 
+@test "herdr-status: state is private and is not written through a symlink" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" SessionStart
+    [ "$(stat -c %a "$BATS_TEST_TMPDIR/run/agency-herdr" 2>/dev/null || stat -f %Lp "$BATS_TEST_TMPDIR/run/agency-herdr")" = "700" ]
+    # A planted symlink in place of the state file is replaced, not followed.
+    echo "victim" > "$BATS_TEST_TMPDIR/victim"
+    rm -f "$BATS_TEST_TMPDIR/run/agency-herdr/w9_p3.tab"
+    ln -s "$BATS_TEST_TMPDIR/victim" "$BATS_TEST_TMPDIR/run/agency-herdr/w9_p3.tab"
+    _tab_event "$herdr" UserPromptSubmit
+    [ "$(cat "$BATS_TEST_TMPDIR/victim")" = "victim" ]
+    # A state directory that is itself a symlink is refused.
+    rm -rf "$BATS_TEST_TMPDIR/run/agency-herdr"; mkdir -p "$BATS_TEST_TMPDIR/elsewhere"
+    ln -s "$BATS_TEST_TMPDIR/elsewhere" "$BATS_TEST_TMPDIR/run/agency-herdr"
+    echo "api-work" > "$BATS_TEST_TMPDIR/tab.label"
+    _tab_event "$herdr" UserPromptSubmit
+    [ -z "$(ls -A "$BATS_TEST_TMPDIR/elsewhere")" ]
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "api-work" ]
+}
+
 @test "herdr-status: tab symbols never touch Herdr's lifecycle API and can be turned off" {
     local herdr; herdr=$(_fake_herdr_tab api-work)
     _tab_event "$herdr" SessionStart
@@ -534,6 +553,17 @@ _launch_project() {
     run env CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents" --dry-run nobody
     assert_failure
     [[ "$output" == *"not registered"* ]]
+}
+
+@test "launch-agents: ignores and rejects agent names that are not plain names" {
+    local proj; proj=$(_launch_project)
+    printf -- '---\nname: x\n---\n' > "$proj/.claude/agents/pat/x;touch pwned.md"
+    run env CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents" --list
+    assert_success
+    [[ "$output" != *"pwned"* ]]
+    run env CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents" --dry-run 'a;b'
+    assert_failure
+    [[ "$output" == *"invalid agent name"* ]]
 }
 
 @test "launch-agents: fails with a pointer when Herdr is absent" {
