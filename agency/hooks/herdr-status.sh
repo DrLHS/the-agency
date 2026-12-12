@@ -15,7 +15,21 @@
 #
 #   SessionStart -> display agent = <agent>, title = <repo>/<principal>/<agent>
 #   SessionEnd   -> cleared
-#   anything else -> no-op
+#
+# Tab label. Herdr draws agent state in its sidebar, not in the tab bar, so a
+# row of agent tabs looks the same whether an agent is busy or waiting for
+# you. Ghostty users had that at a glance from the tab icon. This hook gives
+# the tab label the same three symbols, derived from Claude Code's own events:
+#
+#   ◑ working    UserPromptSubmit, PostToolUse
+#   ○ your turn  SessionStart, Stop, idle Notification
+#   ⚠ attention  Notification (permission prompt, elicitation)
+#
+# That is a label, not a second state report: nothing is sent to Herdr's
+# lifecycle API. The tab's own label is kept ("○ api-work"); a default numeric
+# label becomes the agent name ("○ captain"). SessionEnd puts the original
+# label back. The last state is cached per pane, so a repeated event costs one
+# file read and no Herdr call. Set AGENCY_HERDR_TAB_STATE=0 to turn it off.
 #
 # Reads the event from stdin JSON. Silent failure — never blocks Claude Code.
 # No-op outside Herdr (HERDR_ENV != 1), so it is safe to register everywhere.
@@ -47,6 +61,79 @@ report() {
     fi
 }
 
+# --- Tab label with a state symbol -------------------------------------------
+
+SYM_WORKING="◑" SYM_IDLE="○" SYM_ATTENTION="⚠"
+STATE_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/agency-herdr"
+STATE_FILE="$STATE_DIR/$(printf '%s' "$HERDR_PANE_ID" | tr -c 'A-Za-z0-9_.-' '_').tab"
+
+hcall() {
+    if command -v timeout > /dev/null 2>&1; then
+        timeout 2 "$HERDR_BIN" "$@" 2> /dev/null
+    else
+        "$HERDR_BIN" "$@" 2> /dev/null
+    fi
+}
+
+tab_enabled() {
+    [[ "${AGENCY_HERDR_TAB_STATE:-1}" != "0" && -n "${HERDR_TAB_ID:-}" ]]
+}
+
+# tab_begin <agent>: remember the tab's own label, then show "your turn".
+tab_begin() {
+    tab_enabled || return 0
+    command -v jq > /dev/null 2>&1 || return 0
+    local agent="$1" orig base
+    orig=$(hcall tab get "$HERDR_TAB_ID" | jq -r '.result.tab.label // ""' 2> /dev/null) || orig=""
+    # A label we wrote earlier (session restarted in the same tab): unwrap it.
+    if [[ -f "$STATE_FILE" ]]; then
+        local prev_orig prev_base
+        prev_orig=$(sed -n 2p "$STATE_FILE" 2> /dev/null) || prev_orig=""
+        prev_base=$(sed -n 3p "$STATE_FILE" 2> /dev/null) || prev_base=""
+        case "$orig" in
+            "$SYM_WORKING $prev_base"|"$SYM_IDLE $prev_base"|"$SYM_ATTENTION $prev_base") orig="$prev_orig" ;;
+        esac
+    fi
+    base="$orig"
+    [[ -z "$base" || "$base" =~ ^[0-9]+$ ]] && base="$agent"
+    [[ -n "$base" ]] || return 0
+    mkdir -p "$STATE_DIR" 2> /dev/null || return 0
+    printf '%s\n%s\n%s\n' "idle" "$orig" "$base" > "$STATE_FILE" 2> /dev/null || return 0
+    hcall tab rename "$HERDR_TAB_ID" "$SYM_IDLE $base" > /dev/null || true
+}
+
+# tab_state <working|idle|attention>: relabel only when the state changes.
+tab_state() {
+    tab_enabled || return 0
+    # No SessionStart seen (session resumed, or the hook was registered while
+    # it ran): pick the tab up now, naming it from the environment if needed.
+    if [[ ! -f "$STATE_FILE" ]]; then
+        tab_begin "${CLAUDE_AGENT_NAME:-${CLAUDE_SESSION_NAME:-${AGENTNAME:-}}}"
+        [[ -f "$STATE_FILE" ]] || return 0
+    fi
+    local new="$1" cur orig base sym
+    { IFS= read -r cur; IFS= read -r orig; IFS= read -r base; } < "$STATE_FILE" || true
+    [[ "$cur" == "$new" || -z "$base" ]] && return 0
+    case "$new" in
+        working)   sym="$SYM_WORKING" ;;
+        attention) sym="$SYM_ATTENTION" ;;
+        *)         sym="$SYM_IDLE" ;;
+    esac
+    printf '%s\n%s\n%s\n' "$new" "$orig" "$base" > "$STATE_FILE" 2> /dev/null || return 0
+    hcall tab rename "$HERDR_TAB_ID" "$sym $base" > /dev/null || true
+}
+
+# tab_end: give the tab its own label back.
+tab_end() {
+    [[ -f "$STATE_FILE" ]] || return 0
+    local cur orig base
+    { IFS= read -r cur; IFS= read -r orig; IFS= read -r base; } < "$STATE_FILE" || true
+    rm -f "$STATE_FILE" 2> /dev/null || true
+    tab_enabled || return 0
+    [[ -n "$orig" ]] || orig="$base"
+    [[ -n "$orig" ]] && hcall tab rename "$HERDR_TAB_ID" "$orig" > /dev/null || true
+}
+
 case "${event:-}" in
     SessionStart)
         HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,7 +144,7 @@ case "${event:-}" in
             agent=$("$IDENTITY_TOOL" --agent 2>/dev/null) || agent=""
         fi
         # Fallbacks mirror ghostty-status.sh: explicit names, then the branch.
-        [[ -n "$agent" ]] || agent="${CLAUDE_SESSION_NAME:-${AGENTNAME:-}}"
+        [[ -n "$agent" ]] || agent="${CLAUDE_AGENT_NAME:-${CLAUDE_SESSION_NAME:-${AGENTNAME:-}}}"
         if [[ -z "$agent" ]] && command -v git > /dev/null 2>&1; then
             agent=$(git branch --show-current 2>/dev/null) || agent=""
         fi
@@ -66,9 +153,27 @@ case "${event:-}" in
         agent=$(printf '%s' "$agent" | tr -d '\000-\037' | cut -c1-48)
         address=$(printf '%s' "${address:-$agent}" | tr -d '\000-\037' | cut -c1-96)
         report --display-agent "$agent" --title "$address"
+        tab_begin "$agent"
         ;;
     SessionEnd)
         report --clear-display-agent --clear-title
+        tab_end
+        ;;
+    UserPromptSubmit|PostToolUse)
+        tab_state working
+        ;;
+    Stop)
+        tab_state idle
+        ;;
+    Notification)
+        ntype=""
+        if command -v jq > /dev/null 2>&1; then
+            ntype=$(printf '%s' "$input" | jq -r '.notification_type // ""' 2> /dev/null) || ntype=""
+        fi
+        case "$ntype" in
+            idle_prompt) tab_state idle ;;
+            *)           tab_state attention ;;
+        esac
         ;;
 esac
 

@@ -21,6 +21,17 @@ load 'test_helper'
 
 LIB="${REPO_ROOT}/agency/tools/lib"
 
+# The suite may itself be run from inside a Herdr pane. Keep that pane's ids
+# and the real runtime directory out of the hooks under test.
+setup() {
+    # Same as test_helper's setup, which this one replaces.
+    export BATS_TEST_TMPDIR="$(mktemp -d)"
+    test_isolation_setup
+    cd "${REPO_ROOT}"
+    unset HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_PANE_ID HERDR_ENV
+    export XDG_RUNTIME_DIR="$BATS_TEST_TMPDIR/run"
+}
+
 # Build a PATH directory containing only the named real tools plus any stubs
 # the test adds — lets a test hide sqlite3/python3.13/etc. deterministically.
 _stub_path() {
@@ -323,6 +334,105 @@ SH
     assert_success
 }
 
+# A `herdr` whose tab label lives in a file, so a test can follow the renames.
+_fake_herdr_tab() {
+    local dir="$BATS_TEST_TMPDIR/herdr-tab-bin"
+    mkdir -p "$dir"
+    echo "${1:-api-work}" > "$BATS_TEST_TMPDIR/tab.label"
+    cat > "$dir/herdr" <<SH
+#!/bin/bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/herdr.calls"
+case "\$1 \$2" in
+  "tab get") echo "{\"result\":{\"tab\":{\"label\":\"\$(cat "$BATS_TEST_TMPDIR/tab.label")\"}}}" ;;
+  "tab rename") shift 3; echo "\$*" > "$BATS_TEST_TMPDIR/tab.label" ;;
+esac
+exit 0
+SH
+    chmod +x "$dir/herdr"
+    echo "$dir/herdr"
+}
+
+# _tab_event <herdr> <event> [notification_type] — fire one hook event.
+_tab_event() {
+    local herdr="$1" ev="$2" nt="${3:-}"
+    echo "{\"hook_event_name\":\"$ev\"${nt:+,\"notification_type\":\"$nt\"}}" | env \
+        HERDR_ENV=1 HERDR_PANE_ID=w9:p3 HERDR_TAB_ID=w9:t3 HERDR_BIN_PATH="$herdr" \
+        XDG_RUNTIME_DIR="$BATS_TEST_TMPDIR/run" CLAUDE_AGENT_NAME=builder \
+        "${REPO_ROOT}/agency/hooks/herdr-status.sh"
+}
+
+@test "herdr-status: tab label follows working, attention and your-turn" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" SessionStart
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "○ api-work" ]
+    _tab_event "$herdr" UserPromptSubmit
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "◑ api-work" ]
+    _tab_event "$herdr" Notification permission_prompt
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "⚠ api-work" ]
+    _tab_event "$herdr" PostToolUse
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "◑ api-work" ]
+    _tab_event "$herdr" Stop
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "○ api-work" ]
+    # The idle reminder is not a request for attention.
+    _tab_event "$herdr" Notification idle_prompt
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "○ api-work" ]
+}
+
+@test "herdr-status: SessionEnd restores the tab's own label" {
+    local herdr; herdr=$(_fake_herdr_tab "7")
+    _tab_event "$herdr" SessionStart
+    # A default numeric label is replaced by a name while the session runs.
+    [[ "$(cat "$BATS_TEST_TMPDIR/tab.label")" == "○ "* ]]
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" != "○ 7" ]
+    _tab_event "$herdr" UserPromptSubmit
+    _tab_event "$herdr" SessionEnd
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "7" ]
+}
+
+@test "herdr-status: a restarted session does not stack symbols" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" SessionStart
+    _tab_event "$herdr" UserPromptSubmit
+    _tab_event "$herdr" SessionStart
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "○ api-work" ]
+    _tab_event "$herdr" SessionEnd
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "api-work" ]
+}
+
+@test "herdr-status: an unchanged state makes no Herdr call" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" SessionStart
+    _tab_event "$herdr" UserPromptSubmit
+    local before; before=$(wc -l < "$BATS_TEST_TMPDIR/herdr.calls")
+    _tab_event "$herdr" PostToolUse
+    _tab_event "$herdr" PostToolUse
+    _tab_event "$herdr" UserPromptSubmit
+    [ "$(wc -l < "$BATS_TEST_TMPDIR/herdr.calls")" -eq "$before" ]
+}
+
+@test "herdr-status: a session already running is picked up on its next event" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" UserPromptSubmit
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "◑ api-work" ]
+    _tab_event "$herdr" SessionEnd
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "api-work" ]
+}
+
+@test "herdr-status: tab symbols never touch Herdr's lifecycle API and can be turned off" {
+    local herdr; herdr=$(_fake_herdr_tab api-work)
+    _tab_event "$herdr" SessionStart
+    _tab_event "$herdr" UserPromptSubmit
+    _tab_event "$herdr" Stop
+    run grep -cE "report-agent|release-agent" "$BATS_TEST_TMPDIR/herdr.calls"
+    [ "$output" -eq 0 ]
+    # Off switch: identity is still reported, the label is left alone.
+    rm -rf "$BATS_TEST_TMPDIR/run"; echo "api-work" > "$BATS_TEST_TMPDIR/tab.label"
+    echo '{"hook_event_name":"SessionStart"}' | env AGENCY_HERDR_TAB_STATE=0 \
+        HERDR_ENV=1 HERDR_PANE_ID=w9:p3 HERDR_TAB_ID=w9:t3 HERDR_BIN_PATH="$herdr" \
+        XDG_RUNTIME_DIR="$BATS_TEST_TMPDIR/run" "${REPO_ROOT}/agency/hooks/herdr-status.sh"
+    [ "$(cat "$BATS_TEST_TMPDIR/tab.label")" = "api-work" ]
+}
+
 @test "terminal-setup-herdr: registers the hook once and is idempotent" {
     local proj="$BATS_TEST_TMPDIR/proj" dir; dir=$(_fake_herdr)
     mkdir -p "$proj/.claude" "$proj/agency/hooks"
@@ -336,8 +446,9 @@ JSON
     run env PATH="$dir:$PATH" CLAUDE_PROJECT_DIR="$proj" "${REPO_ROOT}/agency/tools/terminal-setup-herdr"
     assert_success
     assert_output_contains "Already registered"
+    # Identity (SessionStart, SessionEnd) plus the four tab-state events.
     run grep -c "herdr-status.sh" "$proj/.claude/settings.json"
-    [ "$output" -eq 2 ]
+    [ "$output" -eq 6 ]
     # Existing content survives.
     run jq -r '.other, .hooks.SessionStart[0].hooks[0].command' "$proj/.claude/settings.json"
     [ "${lines[0]}" = "true" ]
@@ -358,4 +469,162 @@ JSON
 @test "terminal-setup: auto-detects herdr from TERM_PROGRAM" {
     run grep -A1 -E '^\s+herdr\)' "${REPO_ROOT}/agency/tools/terminal-setup"
     assert_output_contains "terminal-setup-herdr"
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# launch-agents / launch-project under Herdr
+# ─────────────────────────────────────────────────────────────────────────────
+
+# A stand-in `herdr` that answers the calls launch-agents makes with the JSON
+# shapes Herdr 0.9 returns. PANES_JSON overrides the pane list.
+_fake_herdr_launcher() {
+    local dir="$BATS_TEST_TMPDIR/herdr-launch-bin"
+    mkdir -p "$dir"
+    cat > "$dir/herdr" <<SH
+#!/bin/bash
+echo "\$*" >> "$BATS_TEST_TMPDIR/herdr.calls"
+n_file="$BATS_TEST_TMPDIR/herdr.n"
+case "\$1 \$2" in
+  "pane list") if [ -n "\$PANES_JSON" ]; then echo "\$PANES_JSON"; else echo '{"result":{"panes":[]}}'; fi ;;
+  "workspace create") echo '{"result":{"workspace":{"workspace_id":"w7"},"root_pane":{"pane_id":"w7:p1"},"tab":{"tab_id":"w7:t1"}}}' ;;
+  "tab create") n=\$(( \$(cat "\$n_file" 2>/dev/null || echo 1) + 1 )); echo \$n > "\$n_file"
+                echo "{\"result\":{\"root_pane\":{\"pane_id\":\"w7:p\$n\"},\"tab\":{\"tab_id\":\"w7:t\$n\"}}}" ;;
+  "agent start") [ -n "\$FAKE_START_FAILS" ] && exit 1 ;;
+  "pane read") [ -n "\$FAKE_START_FAILS" ] && echo " Yes, I trust this folder" ;;
+esac
+exit 0
+SH
+    chmod +x "$dir/herdr"
+    echo "$dir/herdr"
+}
+
+# A minimal Agency project: three registered agents, the tool under test.
+_launch_project() {
+    local proj="$BATS_TEST_TMPDIR/demo"
+    mkdir -p "$proj/.claude/agents/pat" "$proj/agency/tools"
+    cp "${REPO_ROOT}/agency/tools/launch-agents" "$proj/agency/tools/"
+    chmod +x "$proj/agency/tools/launch-agents"
+    local a
+    for a in reviewer captain builder; do
+        printf -- '---\nname: %s\n---\n' "$a" > "$proj/.claude/agents/pat/$a.md"
+    done
+    echo "$proj"
+}
+
+@test "launch-agents: --list puts the captain first" {
+    local proj; proj=$(_launch_project)
+    run env CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents" --list
+    assert_success
+    [ "${lines[0]}" = "captain" ]
+    [ "${lines[1]}" = "builder" ]
+    [ "${lines[2]}" = "reviewer" ]
+}
+
+@test "launch-agents: --dry-run needs no Herdr and changes nothing" {
+    local proj; proj=$(_launch_project)
+    run env -u HERDR_WORKSPACE_ID HERDR_BIN_PATH=/nonexistent/herdr CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents" --dry-run
+    assert_success
+    [[ "$output" == *"claude --agent captain"* ]]
+    [[ "$output" == *"claude --agent reviewer"* ]]
+}
+
+@test "launch-agents: rejects an agent that is not registered" {
+    local proj; proj=$(_launch_project)
+    run env CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents" --dry-run nobody
+    assert_failure
+    [[ "$output" == *"not registered"* ]]
+}
+
+@test "launch-agents: fails with a pointer when Herdr is absent" {
+    local proj; proj=$(_launch_project)
+    run env HERDR_BIN_PATH=/nonexistent/herdr CLAUDE_PROJECT_DIR="$proj" "$proj/agency/tools/launch-agents"
+    assert_failure
+    [[ "$output" == *"Herdr not found"* ]]
+}
+
+@test "launch-agents: one labelled tab per agent, identity in the tab environment" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    run env HERDR_BIN_PATH="$herdr" HERDR_WORKSPACE_ID=w3 CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents"
+    assert_success
+    [[ "$output" == *"launched: 3, already running: 0, need attention: 0"* ]]
+    run cat "$BATS_TEST_TMPDIR/herdr.calls"
+    [[ "$output" == *"tab create --workspace w3 --cwd $proj --label captain --env CLAUDE_AGENT_NAME=captain --no-focus"* ]]
+    [[ "$output" == *"--label builder --env CLAUDE_AGENT_NAME=builder"* ]]
+    [[ "$output" == *"agent start demo-reviewer --kind claude --pane w7:p4 --timeout 90000 -- --agent reviewer"* ]]
+    # Display metadata only — lifecycle state stays with Herdr's own integration.
+    [[ "$output" != *"report-agent"* ]]
+}
+
+@test "launch-agents: outside Herdr it opens a new workspace and reuses its first tab" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    run env -u HERDR_WORKSPACE_ID HERDR_BIN_PATH="$herdr" CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents" captain builder
+    assert_success
+    run cat "$BATS_TEST_TMPDIR/herdr.calls"
+    [[ "$output" == *"workspace create --cwd $proj --label demo --no-focus"* ]]
+    [[ "$output" == *"tab rename w7:t1 captain"* ]]
+    [[ "$output" == *"agent start demo-captain --kind claude --pane w7:p1"* ]]
+    # Only the second agent needs a new tab.
+    [ "$(grep -c '^tab create' "$BATS_TEST_TMPDIR/herdr.calls")" -eq 1 ]
+}
+
+@test "launch-agents: skips an agent that already has a pane" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    local panes="{\"result\":{\"panes\":[{\"pane_id\":\"w3:p9\",\"cwd\":\"$proj\",\"display_agent\":\"captain\"}]}}"
+    run env PANES_JSON="$panes" HERDR_BIN_PATH="$herdr" HERDR_WORKSPACE_ID=w3 CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents" captain builder
+    assert_success
+    [[ "$output" == *"captain: already running in pane w3:p9"* ]]
+    [[ "$output" == *"launched: 1, already running: 1"* ]]
+    run grep -c "agent start" "$BATS_TEST_TMPDIR/herdr.calls"
+    [ "$output" -eq 1 ]
+}
+
+@test "launch-agents: --no-start opens tabs without starting Claude" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    run env HERDR_BIN_PATH="$herdr" HERDR_WORKSPACE_ID=w3 CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents" --no-start captain
+    assert_success
+    run grep -c "agent start" "$BATS_TEST_TMPDIR/herdr.calls"
+    [ "$output" -eq 0 ]
+}
+
+@test "launch-agents: names the folder-trust prompt and never answers it" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    run env FAKE_START_FAILS=1 HERDR_BIN_PATH="$herdr" HERDR_WORKSPACE_ID=w3 CLAUDE_PROJECT_DIR="$proj" \
+        "$proj/agency/tools/launch-agents" captain
+    assert_failure
+    [[ "$output" == *"trust this folder"* ]]
+    run cat "$BATS_TEST_TMPDIR/herdr.calls"
+    [[ "$output" != *"send-keys"* ]]
+    [[ "$output" != *"send-text"* ]]
+}
+
+@test "launch-project: without Ghostty it hands over to launch-agents under Herdr" {
+    local proj herdr; proj=$(_launch_project); herdr=$(_fake_herdr_launcher)
+    local bin; bin=$(_stub_path bash env dirname basename cat grep jq sort head cut tail)
+    run env -u HERDR_WORKSPACE_ID PATH="$bin" HERDR_BIN_PATH="$herdr" \
+        "${REPO_ROOT}/agency/tools/launch-project" "$proj"
+    assert_success
+    [[ "$output" == *"(Herdr)"* ]]
+    run cat "$BATS_TEST_TMPDIR/herdr.calls"
+    [[ "$output" == *"workspace create --cwd $proj"* ]]
+    [[ "$output" == *"agent start demo-captain"* ]]
+    [[ "$output" != *"builder"* ]]
+}
+
+@test "launch-project: with neither Ghostty nor Herdr it says what to install" {
+    local proj; proj=$(_launch_project)
+    local bin; bin=$(_stub_path bash env dirname basename cat)
+    run env PATH="$bin" HERDR_BIN_PATH=/nonexistent/herdr "${REPO_ROOT}/agency/tools/launch-project" "$proj"
+    assert_failure
+    [[ "$output" == *"Herdr not found either"* ]]
+}
+
+@test "agency init: ships the agent templates agent-create needs" {
+    run grep -c 'agency/agents/templates/\."' "${REPO_ROOT}/agency/tools/lib/_agency-init"
+    [ "$output" -ge 1 ]
+    [ -f "${REPO_ROOT}/agency/agents/templates/generic/agent.md" ]
 }

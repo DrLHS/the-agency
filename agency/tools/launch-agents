@@ -1,0 +1,280 @@
+#!/bin/bash
+#
+# launch-agents — Open one Herdr tab per Agency agent and start Claude in each
+#
+# What Problem: launch-project and the tab-per-agent workflow were written for
+# Ghostty on macOS. Under WSL/Linux there was no way to bring a project's
+# agents up together; each one had to be started by hand in its own pane.
+#
+# How & Why: Herdr exposes tabs, panes and agent start over its CLI. For each
+# agent registered in .claude/agents/<principal>/ this tool creates a tab
+# labelled with the agent name, in the agent's worktree when one exists (the
+# main checkout otherwise), and starts `claude --agent <name>` there.
+# CLAUDE_AGENT_NAME is set in the tab's environment so agent-identity resolves
+# the right agent even when several share the main checkout. Agents that
+# already have a pane (same directory, same display agent) are skipped, so the
+# tool is safe to re-run.
+#
+# Usage:
+#   ./agency/tools/launch-agents                 # every registered agent
+#   ./agency/tools/launch-agents captain builder # only these
+#   ./agency/tools/launch-agents --dry-run
+#
+# Requires: Herdr (https://herdr.dev) with its server running, jq.
+#
+# Written: 2026-12-12 for the WSL/Ubuntu port.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${CLAUDE_PROJECT_DIR:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
+
+if [[ -f "$SCRIPT_DIR/lib/_log-helper" ]]; then
+    source "$SCRIPT_DIR/lib/_log-helper"
+fi
+RUN_ID=$(log_start "launch-agents" "$@" 2>/dev/null) || true
+
+TOOL_VERSION="1.0.0-20261212-000001"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+DRY_RUN=false
+START=true
+CREATE_WORKTREES=false
+WORKSPACE=""            # "", "new", or a workspace id
+START_TIMEOUT_MS=90000
+AGENTS=()
+
+usage() {
+    cat <<'USAGE'
+launch-agents - Open one Herdr tab per Agency agent and start Claude in each
+
+Usage: ./agency/tools/launch-agents [agent...] [options]
+
+With no agent names, launches every agent registered in .claude/agents/.
+The captain is always launched first.
+
+Options:
+  --workspace <id|new>  Herdr workspace for the tabs. Default: the current
+                        workspace inside Herdr, otherwise a new one.
+  --worktrees           Create a missing worktree for each non-captain agent
+                        (via worktree-create). Default: use a worktree only
+                        if it already exists, else the main checkout.
+  --no-start            Open the tabs but do not start Claude in them
+  --dry-run             Print what would be launched, change nothing
+  --list                List registered agents and exit
+  --version, -v         Show tool version
+  --help, -h            Show this help
+USAGE
+}
+
+LIST_ONLY=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --workspace)   WORKSPACE="${2:-}"; [[ -n "$WORKSPACE" ]] || { echo "Error: --workspace needs a value" >&2; exit 1; }; shift 2 ;;
+        --workspace=*) WORKSPACE="${1#*=}"; shift ;;
+        --worktrees)   CREATE_WORKTREES=true; shift ;;
+        --no-start)    START=false; shift ;;
+        --dry-run)     DRY_RUN=true; shift ;;
+        --list)        LIST_ONLY=true; shift ;;
+        --version|-v)  echo "launch-agents $TOOL_VERSION"; exit 0 ;;
+        --help|-h)     usage; exit 0 ;;
+        -*)            echo "Error: unknown option: $1" >&2; echo "Run: launch-agents --help" >&2; exit 1 ;;
+        *)             AGENTS+=("$1"); shift ;;
+    esac
+done
+
+fail() {
+    echo "Error: $*" >&2
+    log_end "$RUN_ID" "failure" 1 0 "$*" 2>/dev/null || true
+    exit 1
+}
+
+# --- Registered agents: .claude/agents/<principal>/<agent>.md -----------------
+
+registered_agents() {
+    local f name
+    local -a rest=()
+    local have_captain=false
+    for f in "$PROJECT_ROOT"/.claude/agents/*/*.md; do
+        [[ -f "$f" ]] || continue
+        name="$(basename "$f" .md)"
+        if [[ "$name" == "captain" ]]; then
+            have_captain=true
+        else
+            rest+=("$name")
+        fi
+    done
+    [[ "$have_captain" == "true" ]] && echo captain
+    if ((${#rest[@]})); then
+        printf '%s\n' "${rest[@]}" | sort -u
+    fi
+}
+
+registration_file() {
+    local f
+    for f in "$PROJECT_ROOT"/.claude/agents/*/"$1".md; do
+        [[ -f "$f" ]] && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+# Workstream comes from the registration's @agency/workstreams/<ws>/ import.
+agent_workstream() {
+    local reg ws
+    reg="$(registration_file "$1")" || return 1
+    ws="$(grep -oE '^@agency/workstreams/[^/]+/' "$reg" | head -1 | cut -d/ -f3)" || true
+    [[ -n "$ws" ]] && echo "$ws"
+}
+
+# Directory the agent works in: its worktree if there is one, else the root.
+agent_dir() {
+    local agent="$1" ws name
+    if [[ "$agent" == "captain" ]]; then
+        echo "$PROJECT_ROOT"; return 0
+    fi
+    name="$agent"
+    if ws="$(agent_workstream "$agent")" && [[ -x "$SCRIPT_DIR/worktree-create" ]]; then
+        name="$("$SCRIPT_DIR/worktree-create" --compute-only --workstream "$ws" --agent "$agent" 2>/dev/null | tail -1)" || name="$agent"
+        [[ -n "$name" ]] || name="$agent"
+    fi
+    local wt="$PROJECT_ROOT/.claude/worktrees/$name"
+    if [[ ! -d "$wt" && "$CREATE_WORKTREES" == "true" && "$DRY_RUN" == "false" ]]; then
+        if [[ -n "${ws:-}" ]]; then
+            "$SCRIPT_DIR/worktree-create" --workstream "$ws" --agent "$agent" >&2 || true
+        else
+            "$SCRIPT_DIR/worktree-create" "$agent" >&2 || true
+        fi
+    fi
+    if [[ -d "$wt" ]]; then echo "$wt"; else echo "$PROJECT_ROOT"; fi
+}
+
+ALL_AGENTS=()
+while IFS= read -r a; do [[ -n "$a" ]] && ALL_AGENTS+=("$a"); done < <(registered_agents)
+
+if [[ "$LIST_ONLY" == "true" ]]; then
+    ((${#ALL_AGENTS[@]})) && printf '%s\n' "${ALL_AGENTS[@]}"
+    log_end "$RUN_ID" "success" 0 0 "listed ${#ALL_AGENTS[@]} agent(s)" 2>/dev/null || true
+    exit 0
+fi
+
+((${#ALL_AGENTS[@]})) || fail "no agents registered in $PROJECT_ROOT/.claude/agents/ (run agency init, then agent-create)"
+
+if ((${#AGENTS[@]} == 0)); then
+    AGENTS=("${ALL_AGENTS[@]}")
+else
+    for a in "${AGENTS[@]}"; do
+        registration_file "$a" >/dev/null || fail "agent '$a' is not registered (registered: ${ALL_AGENTS[*]})"
+    done
+fi
+
+PROJECT_NAME="$(basename "$PROJECT_ROOT")"
+
+# --- Dry run needs no Herdr ---------------------------------------------------
+
+if [[ "$DRY_RUN" == "true" ]]; then
+    echo "launch-agents (dry run) — project: $PROJECT_NAME"
+    for a in "${AGENTS[@]}"; do
+        d="$(agent_dir "$a")"
+        if [[ "$START" == "true" ]]; then
+            echo "  $a  →  tab \"$a\" in $d, claude --agent $a"
+        else
+            echo "  $a  →  tab \"$a\" in $d (not started)"
+        fi
+    done
+    log_end "$RUN_ID" "success" 0 0 "dry run: ${#AGENTS[@]} agent(s)" 2>/dev/null || true
+    exit 0
+fi
+
+# --- Herdr --------------------------------------------------------------------
+
+command -v jq >/dev/null 2>&1 || fail "jq is required"
+command -v "$HERDR" >/dev/null 2>&1 || fail "Herdr not found. launch-agents needs Herdr (https://herdr.dev); on macOS with Ghostty use launch-project."
+PANES_JSON="$("$HERDR" pane list 2>/dev/null)" || fail "cannot reach the Herdr server (start Herdr first: herdr)"
+
+if [[ -z "$WORKSPACE" ]]; then
+    WORKSPACE="${HERDR_WORKSPACE_ID:-new}"
+fi
+if [[ "$WORKSPACE" == "new" ]]; then
+    ws_json="$("$HERDR" workspace create --cwd "$PROJECT_ROOT" --label "$PROJECT_NAME" --no-focus)" \
+        || fail "could not create a Herdr workspace"
+    WORKSPACE="$(jq -r '.result.workspace.workspace_id' <<<"$ws_json")"
+    FIRST_PANE="$(jq -r '.result.root_pane.pane_id' <<<"$ws_json")"
+    FIRST_TAB="$(jq -r '.result.tab.tab_id' <<<"$ws_json")"
+else
+    FIRST_PANE=""
+    FIRST_TAB=""
+fi
+
+echo "launch-agents — project: $PROJECT_NAME, workspace: $WORKSPACE"
+
+launched=0 skipped=0 problems=0
+
+for a in "${AGENTS[@]}"; do
+    d="$(agent_dir "$a")"
+
+    # Already running? A pane in the same directory that our status hook has
+    # labelled with this agent.
+    existing="$(jq -r --arg d "$d" --arg a "$a" \
+        '.result.panes[] | select(.cwd == $d and (.display_agent // "") == $a) | .pane_id' <<<"$PANES_JSON" | head -1)"
+    if [[ -n "$existing" ]]; then
+        echo "  $a: already running in pane $existing — skipped"
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    pane=""
+    # A new workspace comes with one empty tab; give it to the first agent
+    # when the directory matches, so no blank tab is left behind.
+    if [[ -n "$FIRST_PANE" && "$d" == "$PROJECT_ROOT" ]]; then
+        pane="$FIRST_PANE"
+        "$HERDR" tab rename "$FIRST_TAB" "$a" >/dev/null 2>&1 || true
+        "$HERDR" pane run "$pane" "export CLAUDE_AGENT_NAME=$a" >/dev/null 2>&1 || true
+        FIRST_PANE=""
+    else
+        tab_json="$("$HERDR" tab create --workspace "$WORKSPACE" --cwd "$d" --label "$a" \
+            --env "CLAUDE_AGENT_NAME=$a" --no-focus 2>&1)" || {
+            echo "  $a: could not create a tab — $tab_json" >&2
+            problems=$((problems + 1))
+            continue
+        }
+        pane="$(jq -r '.result.root_pane.pane_id // empty' <<<"$tab_json")"
+    fi
+    if [[ -z "$pane" ]]; then
+        echo "  $a: Herdr did not return a pane id" >&2
+        problems=$((problems + 1))
+        continue
+    fi
+
+    "$HERDR" pane report-metadata "$pane" --source agency --display-agent "$a" >/dev/null 2>&1 || true
+
+    where="main checkout"
+    [[ "$d" != "$PROJECT_ROOT" ]] && where="worktree ${d#"$PROJECT_ROOT"/}"
+
+    if [[ "$START" == "false" ]]; then
+        echo "  $a: tab opened in pane $pane ($where), not started"
+        launched=$((launched + 1))
+        continue
+    fi
+
+    if "$HERDR" agent start "$PROJECT_NAME-$a" --kind claude --pane "$pane" \
+            --timeout "$START_TIMEOUT_MS" -- --agent "$a" >/dev/null 2>&1; then
+        echo "  $a: started in pane $pane ($where)"
+        launched=$((launched + 1))
+    else
+        # Most often Claude is waiting on its first-run folder-trust prompt.
+        # That answer belongs to the user; say so rather than answer it.
+        if "$HERDR" pane read "$pane" --source visible 2>/dev/null | grep -qi "trust this folder"; then
+            echo "  $a: tab opened in pane $pane ($where) — Claude is asking whether you trust this folder; answer it in that tab" >&2
+        else
+            echo "  $a: tab opened in pane $pane ($where), but Claude did not report ready — check that tab" >&2
+        fi
+        problems=$((problems + 1))
+    fi
+done
+
+echo "launched: $launched, already running: $skipped, need attention: $problems"
+
+if ((problems > 0)); then
+    log_end "$RUN_ID" "failure" 1 0 "$launched launched, $problems need attention" 2>/dev/null || true
+    exit 1
+fi
+log_end "$RUN_ID" "success" 0 0 "$launched launched, $skipped already running" 2>/dev/null || true

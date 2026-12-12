@@ -78,12 +78,34 @@ at `/mnt/<drive>/...`.
 herdr integration install claude     # Herdr's own hook: idle / working / blocked
 ```
 
-`terminal-setup` registers `agency/hooks/herdr-status.sh` on SessionStart and
-SessionEnd in `.claude/settings.json`. On session start the hook tells Herdr
-which Agency agent is in the pane (display agent = agent name, title =
+`terminal-setup` registers `agency/hooks/herdr-status.sh` in
+`.claude/settings.json`. On session start the hook tells Herdr which Agency
+agent is in the pane (display agent = agent name, title =
 `repo/principal/agent`) and clears it at session end. It reports display
 metadata only; agent state stays with Herdr's own Claude integration so the
 two never conflict. Outside Herdr the hook exits immediately.
+
+Herdr shows agent state in its sidebar, not in the tab bar. So the hook also
+puts a state symbol in front of the tab label, as the Ghostty integration did:
+`◑ builder` working, `○ builder` your turn, `⚠ builder` waiting on a
+permission prompt. A tab you named keeps its name behind the symbol, and the
+original label is restored when the session ends. Set
+`AGENCY_HERDR_TAB_STATE=0` to leave tab labels alone.
+
+To bring a project's agents up together, one Herdr tab each:
+
+```bash
+./agency/tools/launch-agents             # every agent registered in .claude/agents/
+./agency/tools/launch-agents captain qa  # only these
+./agency/tools/launch-agents --dry-run   # show the plan
+```
+
+Each tab is labelled with the agent, opens in the agent's worktree when one
+exists (`--worktrees` creates missing ones) and runs `claude --agent <name>`.
+Agents that already have a tab are skipped, so re-running is safe. The first
+time Claude Code opens a folder it asks whether you trust it; `launch-agents`
+reports that and leaves the answer to you. `launch-project <path>` does the
+same for the captain alone, in a new Herdr workspace, when Ghostty is absent.
 
 The Ghostty status hooks exit immediately unless `TERM_PROGRAM=ghostty`.
 `ghostty-*` and `icloud-setup` are macOS tools; skip them. The Claude Code
@@ -112,6 +134,10 @@ entry.
 - `dispatch-monitor`, `templates/TOOL.py` — re-exec under `python3.13`.
 - `hooks/herdr-status.sh`, `tools/terminal-setup-herdr` — Herdr terminal provider;
   `terminal-setup` selects it inside Herdr.
+- `tools/launch-agents` — one Herdr tab per agent; `launch-project` uses it
+  when Ghostty is absent.
+- `agency init` — now ships `agency/agents/templates/`; without it
+  `agent-create` failed in every new repo.
 - `agent-create` — `sed -i ''` (BSD only) replaced with a portable form.
 - `_path-resolve`, `config` — an OS user missing from `principals:` resolved
   to `"unknown "` with a trailing space, and `principal` printed a Python dict.

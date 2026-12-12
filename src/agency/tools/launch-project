@@ -1,11 +1,11 @@
 #!/bin/bash
-# launch-project - Launch into a project in a new Ghostty tab
+# launch-project - Launch into a project in a new Ghostty tab (macOS) or Herdr workspace (Linux/WSL)
 #
 # Usage:
 #   ./agency/tools/launch-project /path/to/project
 #   ./agency/tools/launch-project my-project  # Looks up in projects.json
 #
-# Requires: macOS + Ghostty
+# Requires: macOS + Ghostty, or Herdr on Linux/WSL
 
 set -euo pipefail
 
@@ -27,7 +27,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" || -z "${1:-}" ]]; then
     echo "  ./agency/tools/launch-project /path/to/project"
     echo "  ./agency/tools/launch-project my-project  # Looks up in projects.json"
     echo ""
-    echo "Requires: macOS + Ghostty"
+    echo "Requires: macOS + Ghostty, or Herdr on Linux/WSL"
     exit 0
 fi
 
@@ -66,9 +66,20 @@ if [[ -z "$PROJECT_PATH" || ! -d "$PROJECT_PATH" ]]; then
     exit 1
 fi
 
-# Check for Ghostty
+# Without Ghostty (Linux, WSL), use Herdr: a new workspace with the captain in
+# its first tab. launch-agents does the work so both entry points behave alike.
 if ! command -v ghostty &>/dev/null && [[ ! -d "/Applications/Ghostty.app" ]]; then
-    echo -e "${RED}Error:${NC} Ghostty not found"
+    if command -v "${HERDR_BIN_PATH:-herdr}" &>/dev/null; then
+        if [[ ! -x "$PROJECT_PATH/agency/tools/launch-agents" ]]; then
+            echo -e "${RED}Error:${NC} $PROJECT_PATH has no agency/tools/launch-agents (run: agency update)"
+            exit 1
+        fi
+        echo -e "${GREEN}Launching:${NC} $PROJECT_NAME (Herdr)"
+        echo -e "${GREEN}Path:${NC} $PROJECT_PATH"
+        CLAUDE_PROJECT_DIR="$PROJECT_PATH" exec "$PROJECT_PATH/agency/tools/launch-agents" --workspace new captain
+    fi
+    echo -e "${RED}Error:${NC} Ghostty not found, and Herdr not found either"
+    echo "Install Ghostty (macOS) or Herdr (https://herdr.dev, Linux/WSL)."
     exit 1
 fi
 

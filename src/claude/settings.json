@@ -54,6 +54,10 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/agency/tools/iscp-check"
+          },
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/herdr-status.sh"
           }
         ]
       }
@@ -100,6 +104,14 @@
             "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/ghostty-status.sh"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/herdr-status.sh"
+          }
+        ]
       }
     ],
     "PermissionRequest": [],
@@ -120,6 +132,10 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/agency/tools/iscp-check"
+          },
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/herdr-status.sh"
           }
         ]
       }
@@ -134,6 +150,10 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/idle-mail-check.sh"
+          },
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/agency/hooks/herdr-status.sh"
           }
         ]
       }
