@@ -406,6 +406,13 @@ YAML_EOF
                 [[ -f "$af" ]] && cp "$af" "$TARGET_DIR/agency/agents/$agent_name/"
             done
         done
+        # Agent templates are one directory per type (templates/generic/, ...).
+        # The .md-only loop above copies templates/INDEX.md and nothing else,
+        # which left agent-create failing with "template 'generic' not found"
+        # in every freshly initialized repo.
+        if [[ -d "$AGENCY_SOURCE/agency/agents/templates" ]]; then
+            cp -R "$AGENCY_SOURCE/agency/agents/templates/." "$TARGET_DIR/agency/agents/templates/"
+        fi
     fi
 
     # Hooks — D41-R26: directory-level copy. Old hardcoded list missed
